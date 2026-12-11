@@ -6,7 +6,8 @@ rank), with varying sizes and stages that take turns lagging behind, the last
 stage's broadcast reaches every other stage intact (CUDA), and every rank makes
 the same transport choice when one rank cannot set it up. A receiving stage that
 pads the batch differently re-splits each TP rank's sequence-parallel rows, and
-both transports carry sequence-parallel and whole tensors side by side.
+both transports carry sequence-parallel and whole tensors side by side. Without
+copy engines, the PP handler's broadcasts run on the PP broadcast group.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -28,10 +29,12 @@ import torch
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
+    get_pp_broadcast_group,
     get_pp_group,
     get_tp_group,
 )
 from vllm.distributed.pp_transport import (
+    NcclBroadcast,
     NcclTransport,
     PPTransport,
     create_pp_transport,
@@ -259,25 +262,27 @@ class PPTransportWorker:
             self._teardown()
 
     def run_broadcast_group(
-        self, pp_size: int, port: int, tp_size: int, supplied: bool, spec_steps: int
+        self, pp_size: int, port: int, tp_size: int, spec_steps: int
     ) -> None:
+        """The PP broadcast group has the PP group's ranks on a communicator of
+        its own, and the PP handler's NCCL broadcasts over it reach every other
+        stage intact."""
         from vllm.v1.worker.gpu.pp_utils import PPHandler
 
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
-        group = None
         try:
-            if supplied:
-                group = pp_group.make_sibling_device_group("custom_pp_broadcast")
+            group = get_pp_broadcast_group()
+            assert group.ranks == pp_group.ranks
+            assert group.device_group is not pp_group.device_group
             device = torch.device("cuda")
-            handler = PPHandler(4, spec_steps, device, broadcast_group=group)
+            handler = PPHandler(4, spec_steps, device)
             assert set(handler.broadcasts) == (
                 {"sampled", "drafts"} if spec_steps else {"sampled"}
             )
             for name, broadcast in handler.broadcasts.items():
-                if supplied:
-                    assert broadcast.group is group
+                assert isinstance(broadcast, NcclBroadcast)
                 specs = handler.broadcast_specs[name]
                 expected = {
                     key: torch.arange(size, dtype=dtype, device=device)
@@ -292,8 +297,6 @@ class PPTransportWorker:
                             received[key], tensor, rtol=0, atol=0
                         )
         finally:
-            if group is not None:
-                torch.distributed.destroy_process_group(group)
             self._teardown()
 
     def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
@@ -508,16 +511,9 @@ def test_copy_engine_fabric_pp4():
 
 
 @_multi_gpu(num_gpus=2)
-@pytest.mark.parametrize("supplied", [False, True])
 @pytest.mark.parametrize("spec_steps", [0, 2])
-def test_pp_handler_broadcast_group(supplied, spec_steps):
-    _run_scenario(
-        "run_broadcast_group",
-        2,
-        copy_engines=False,
-        supplied=supplied,
-        spec_steps=spec_steps,
-    )
+def test_pp_handler_broadcast_group(spec_steps):
+    _run_scenario("run_broadcast_group", 2, copy_engines=False, spec_steps=spec_steps)
 
 
 @_multi_gpu(num_gpus=2)
